@@ -127,31 +127,41 @@ extension SyncClient: DependencyKey {
             throw SyncError(message: "Merge failed during backup: \(error.localizedDescription)")
         }
 
-        func wrap(_ stage: String, _ work: () async throws -> Void) async throws {
-            do {
-                try Task.checkCancellation()
-                try await work()
-                try Task.checkCancellation()
-            } catch {
-                logger.error("Merge failed at \(stage): \(error.localizedDescription)")
-                throw SyncError(
-                    message: "Merge failed during \(stage): \(error.localizedDescription). Local backup saved at \(backupPath).",
-                    recoveryBackupPath: backupPath
-                )
-            }
+        progress?("Downloading from server...")
+        try await runMergeStage("download", backupPath: backupPath) {
+            try await fullSync(.download, false)
         }
 
-        progress?("Downloading from server...")
-        try await wrap("download") { try await fullSync(.download, false) }
-
         progress?("Merging in local data...")
-        try await wrap("merge import") { try await importBackup(backupPath) }
+        try await runMergeStage("merge import", backupPath: backupPath) {
+            try await importBackup(backupPath)
+        }
 
         progress?("Uploading merged collection...")
-        try await wrap("upload") { try await fullSync(.upload, true) }
+        try await runMergeStage("upload", backupPath: backupPath) {
+            try await fullSync(.upload, true)
+        }
 
         try? FileManager.default.removeItem(at: backupURL)
         logger.info("Merge complete")
+    }
+
+    private static func runMergeStage(
+        _ stage: String,
+        backupPath: String,
+        _ work: () async throws -> Void
+    ) async throws {
+        do {
+            try Task.checkCancellation()
+            try await work()
+            try Task.checkCancellation()
+        } catch {
+            logger.error("Merge failed at \(stage): \(error.localizedDescription)")
+            throw SyncError(
+                message: "Merge failed during \(stage): \(error.localizedDescription). Local backup saved at \(backupPath).",
+                recoveryBackupPath: backupPath
+            )
+        }
     }
 
     private static func syncCredentials() throws -> (String, String) {

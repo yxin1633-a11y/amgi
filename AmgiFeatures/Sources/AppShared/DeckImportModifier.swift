@@ -13,7 +13,7 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
-private enum ImportAlert: Equatable {
+private enum ImportAlert: Equatable, Sendable {
     case succeeded(String)
     case failed(String)
 
