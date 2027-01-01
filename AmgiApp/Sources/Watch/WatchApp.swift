@@ -6,6 +6,7 @@
 //
 
 import AnkiBackend
+import AnkiClients
 import Dependencies
 import Foundation
 import Sharing
@@ -55,6 +56,7 @@ struct WatchApp: App {
     }
 
     private static func setUpBackend() throws {
+        AnkiClientsRegistration.ensureLiveClientsLinked()
         try prepareDependencies {
             let backend = try AnkiBackend(preferredLangs: ["en"])
             // Unprofiled path on purpose: the watch is a separate device

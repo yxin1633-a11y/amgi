@@ -28,6 +28,7 @@ public enum AmgiRoot {
 
     @MainActor
     private static func bootstrapBody() {
+        AnkiClientsRegistration.ensureLiveClientsLinked()
         WordSpotlightController.shared.installNotificationDelegate()
         // Multi-profile bootstrap: migrate legacy single-collection layout
         // into the default profile, then open the selected profile's
