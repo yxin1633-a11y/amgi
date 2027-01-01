@@ -60,6 +60,7 @@ jobs:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
 
       - name: Install Rust nightly with rust-src
+        if: github.event_name != 'workflow_dispatch'
         run: rustup toolchain install "$NIGHTLY_TOOLCHAIN" --profile minimal --component rust-src
 
       - name: Cache Rust build artifacts
@@ -74,7 +75,18 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch == 'ARM64' && 'rust' || format('{0}-rust', runner.arch) }}-1.95-
 
+      - name: Install prebuilt protoc (dispatch fast path)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p "$RUNNER_TEMP/protoc"
+          curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v30.2/protoc-30.2-osx-universal_binary.zip" -o "$RUNNER_TEMP/protoc.zip"
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          chmod +x "$RUNNER_TEMP/protoc/bin/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
+
       - name: Install Homebrew dependencies
+        if: github.event_name != 'workflow_dispatch'
         run: |
           brew install protobuf swift-protobuf
 
@@ -82,11 +94,14 @@ jobs:
         uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
 
       - name: Build Rust XCFramework
+        env:
+          AMGI_IOS_DEVICE_ONLY: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
         run: |
           chmod +x ./scripts/build-xcframework.sh
           ./scripts/build-xcframework.sh
 
       - name: Generate Swift protobuf types
+        if: github.event_name != 'workflow_dispatch'
         run: |
           chmod +x ./scripts/generate-protos.sh
           ./scripts/generate-protos.sh
