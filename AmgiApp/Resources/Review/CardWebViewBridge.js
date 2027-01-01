@@ -525,14 +525,58 @@ function amgiScheduleCardThemeReport() {
 }
 
 // ── Script re-execution (mirrors upstream replaceScript) ─────────────
+var AMGI_JS_MIME_TYPES = new Set([
+    'application/ecmascript',
+    'application/javascript',
+    'application/x-ecmascript',
+    'application/x-javascript',
+    'text/ecmascript',
+    'text/javascript',
+    'text/javascript1.0',
+    'text/javascript1.1',
+    'text/javascript1.2',
+    'text/javascript1.3',
+    'text/javascript1.4',
+    'text/javascript1.5',
+    'text/jscript',
+    'text/livescript',
+    'text/x-ecmascript',
+    'text/x-javascript',
+]);
+function amgiIsExecutableScript(script) {
+    if (!script) return false;
+    if (script.getAttribute('data-amgi-card-script') === '1') return true;
+    var rawType = script.getAttribute('type');
+    if (rawType === null) return true;
+    var trimmed = rawType.trim();
+    if (trimmed === '') return true;
+    var essence = trimmed.toLowerCase().split(';')[0].trim();
+    return essence === 'module' || AMGI_JS_MIME_TYPES.has(essence);
+}
 function amgiReplaceScript(oldScript) {
     return new Promise(function(resolve) {
         var newScript = document.createElement('script');
         var mustWaitForNetwork = !!oldScript.getAttribute('src');
+        var scriptType = oldScript.getAttribute('data-amgi-script-type');
+        if (!scriptType) {
+            var rawType = oldScript.getAttribute('type');
+            if (rawType && rawType.trim().toLowerCase() === 'module') {
+                scriptType = 'module';
+            }
+        }
+        if (scriptType === 'module') {
+            newScript.setAttribute('type', 'module');
+        }
         oldScript.getAttributeNames().forEach(function(name) {
-            if (name === 'type' || name === 'data-amgi-card-script') return;
+            if (name === 'type' || name === 'data-amgi-card-script' || name === 'data-amgi-script-type') return;
             var v = oldScript.getAttribute(name);
-            if (v !== null) newScript.setAttribute(name, v);
+            if (v !== null) {
+                try {
+                    newScript.setAttribute(name, v);
+                } catch (e) {
+                    console.warn('Skipped invalid script attribute', name, e);
+                }
+            }
         });
         newScript.addEventListener('load', function() { resolve(); });
         newScript.addEventListener('error', function() { resolve(); });
@@ -565,7 +609,9 @@ async function amgiSetInnerHTML(element, html) {
     element.innerHTML = html;
     amgiHoistDynamicHeadResources(element);
     for (var script of Array.from(element.getElementsByTagName('script'))) {
-        await amgiReplaceScript(script);
+        if (amgiIsExecutableScript(script)) {
+            await amgiReplaceScript(script);
+        }
     }
 }
 

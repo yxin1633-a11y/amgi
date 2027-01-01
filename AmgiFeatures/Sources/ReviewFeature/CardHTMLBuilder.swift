@@ -6,6 +6,7 @@
 //
 
 import AppCore
+import Foundation
 import OSLog
 import SwiftUI
 import Theme
@@ -97,15 +98,11 @@ extension CardWebView {
 
     // Compiled once instead of per call. These are fixed patterns, and
     // `NSRegularExpression(pattern:)` parses and compiles the pattern every
-    // time — three of those ran on each card render.
+    // time — these ran on each card render.
     private static let soundTagRegex = try? NSRegularExpression(pattern: CardText.soundMarkerPattern)
     private static let ttsTagRegex = try? NSRegularExpression(
         pattern: #"\[anki:tts([^\]]*)\](.*?)\[/anki:tts\]"#,
         options: [.dotMatchesLineSeparators, .caseInsensitive]
-    )
-    private static let scriptTagRegex = try? NSRegularExpression(
-        pattern: #"<script\b([^>]*)>"#,
-        options: [.caseInsensitive]
     )
 
     /// Converts Anki `[sound:filename.ext]` markers to a hidden `<audio>` + styled play button.
@@ -173,33 +170,314 @@ extension CardWebView {
         return result
     }
 
+    private enum ScriptExecutionKind {
+        case nonExecutable
+        case classic
+        case module
+    }
+
+    private struct ParsedScriptAttribute {
+        let name: String
+        let value: String?
+        let fullRange: Range<String.Index>
+    }
+
+    private struct ParsedScriptOpeningTag {
+        let closeBracketIndex: String.Index
+        let tagEndIndex: String.Index
+        let attributes: [ParsedScriptAttribute]
+    }
+
+    private static let javascriptMIMETypes: Set<String> = [
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    ]
+
+    private static let commentOpenBytes: [UInt8] = Array("<!--".utf8)
+    private static let commentCloseBytes: [UInt8] = Array("-->".utf8)
+    private static let scriptOpenBytes: [UInt8] = Array("<script".utf8)
+    private static let scriptCloseBytes: [UInt8] = Array("</script".utf8)
+
     static func deferCardScripts(in html: String) -> String {
-        guard let regex = scriptTagRegex else { return html }
+        let bytes = html.utf8
+        let end = bytes.endIndex
+        var scan = bytes.startIndex
+        var cursor = bytes.startIndex
+        var output = ""
+        var modified = false
 
-        let range = NSRange(html.startIndex..., in: html)
-        let matches = regex.matches(in: html, range: range)
-        var result = html
+        while scan < end {
+            guard bytes[scan] == 0x3C else { // '<'
+                scan = bytes.index(after: scan)
+                continue
+            }
 
-        for match in matches.reversed() {
-            guard let matchRange = Range(match.range, in: result),
-                  let attrsRange = Range(match.range(at: 1), in: result) else { continue }
+            if let afterCommentOpen = matchASCIIExact(bytes, at: scan, literal: commentOpenBytes) {
+                scan = findHTMLCommentEnd(in: bytes, from: afterCommentOpen)
+                continue
+            }
 
-            let attrs = String(result[attrsRange])
-            let withoutQuotedType = attrs.replacingOccurrences(
-                of: #"\stype\s*=\s*(["']).*?\1"#,
-                with: "",
-                options: .regularExpression
-            )
-            let cleanedAttrs = withoutQuotedType.replacingOccurrences(
-                of: #"\stype\s*=\s*[^\s>]+"#,
-                with: "",
-                options: .regularExpression
-            )
+            if let afterScriptName = matchASCIICaseInsensitive(bytes, at: scan, literal: scriptOpenBytes),
+               afterScriptName < end,
+               isTagNameDelimiter(bytes[afterScriptName])
+            {
+                guard let parsed = parseScriptOpeningTag(in: html, afterTagName: afterScriptName) else {
+                    break
+                }
 
-            let replacement = "<script type=\"application/x-amgi-card-script\" data-amgi-card-script=\"1\"\(cleanedAttrs)>"
-            result.replaceSubrange(matchRange, with: replacement)
+                let firstTypeAttr = parsed.attributes.first(where: { $0.name == "type" })
+                let kind = classifyScriptType(firstTypeAttr?.value)
+
+                if kind != .nonExecutable {
+                    if !modified {
+                        output.reserveCapacity(html.utf8.count + 128)
+                        modified = true
+                    }
+                    output.append(contentsOf: html[cursor..<scan])
+
+                    let cleanedAttrs = buildCleanedScriptAttributes(
+                        in: html,
+                        from: afterScriptName,
+                        to: parsed.closeBracketIndex,
+                        attributes: parsed.attributes
+                    )
+                    output.append("<script type=\"application/x-amgi-card-script\" data-amgi-card-script=\"1\"")
+                    if kind == .module {
+                        output.append(" data-amgi-script-type=\"module\"")
+                    }
+                    if !cleanedAttrs.isEmpty, let firstByte = cleanedAttrs.utf8.first, !isHTMLWhitespace(firstByte) {
+                        output.append(" ")
+                    }
+                    output.append(cleanedAttrs)
+                    output.append(">")
+                    cursor = parsed.tagEndIndex
+                }
+
+                scan = findScriptCloseTagEnd(in: bytes, from: parsed.tagEndIndex)
+                continue
+            }
+
+            scan = bytes.index(after: scan)
         }
 
+        guard modified else { return html }
+        output.append(contentsOf: html[cursor..<end])
+        return output
+    }
+
+    private static func isHTMLWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0C || byte == 0x0D
+    }
+
+    private static func isTagNameDelimiter(_ byte: UInt8) -> Bool {
+        isHTMLWhitespace(byte) || byte == 0x3E || byte == 0x2F // '>' or '/'
+    }
+
+    private static func asciiLowercased(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x41 && byte <= 0x5A) ? (byte + 32) : byte
+    }
+
+    private static func matchASCIIExact(
+        _ bytes: String.UTF8View,
+        at start: String.Index,
+        literal: [UInt8]
+    ) -> String.Index? {
+        var idx = start
+        for expected in literal {
+            guard idx < bytes.endIndex, bytes[idx] == expected else { return nil }
+            idx = bytes.index(after: idx)
+        }
+        return idx
+    }
+
+    private static func matchASCIICaseInsensitive(
+        _ bytes: String.UTF8View,
+        at start: String.Index,
+        literal: [UInt8]
+    ) -> String.Index? {
+        var idx = start
+        for expected in literal {
+            guard idx < bytes.endIndex, asciiLowercased(bytes[idx]) == expected else { return nil }
+            idx = bytes.index(after: idx)
+        }
+        return idx
+    }
+
+    private static func findHTMLCommentEnd(in bytes: String.UTF8View, from start: String.Index) -> String.Index {
+        var idx = start
+        while idx < bytes.endIndex {
+            if bytes[idx] == 0x2D, let afterClose = matchASCIIExact(bytes, at: idx, literal: commentCloseBytes) {
+                return afterClose
+            }
+            idx = bytes.index(after: idx)
+        }
+        return bytes.endIndex
+    }
+
+    private static func findScriptCloseTagEnd(in bytes: String.UTF8View, from start: String.Index) -> String.Index {
+        var idx = start
+        while idx < bytes.endIndex {
+            if bytes[idx] == 0x3C,
+               let afterName = matchASCIICaseInsensitive(bytes, at: idx, literal: scriptCloseBytes),
+               afterName < bytes.endIndex,
+               isTagNameDelimiter(bytes[afterName])
+            {
+                var closeScan = afterName
+                while closeScan < bytes.endIndex {
+                    if bytes[closeScan] == 0x3E { // '>'
+                        return bytes.index(after: closeScan)
+                    }
+                    closeScan = bytes.index(after: closeScan)
+                }
+                return bytes.endIndex
+            }
+            idx = bytes.index(after: idx)
+        }
+        return bytes.endIndex
+    }
+
+    private static func parseScriptOpeningTag(
+        in html: String,
+        afterTagName: String.Index
+    ) -> ParsedScriptOpeningTag? {
+        let bytes = html.utf8
+        let end = bytes.endIndex
+        var pos = afterTagName
+        var attributes: [ParsedScriptAttribute] = []
+
+        while pos < end {
+            let wsStart = pos
+            while pos < end, isHTMLWhitespace(bytes[pos]) {
+                pos = bytes.index(after: pos)
+            }
+            guard pos < end else { return nil }
+
+            let byte = bytes[pos]
+            if byte == 0x3E { // '>'
+                return ParsedScriptOpeningTag(
+                    closeBracketIndex: pos,
+                    tagEndIndex: bytes.index(after: pos),
+                    attributes: attributes
+                )
+            }
+            if byte == 0x2F { // '/'
+                pos = bytes.index(after: pos)
+                continue
+            }
+
+            let nameStart = pos
+            while pos < end {
+                let b = bytes[pos]
+                if isHTMLWhitespace(b) || b == 0x3D || b == 0x3E || b == 0x2F { // '=', '>', '/'
+                    break
+                }
+                pos = bytes.index(after: pos)
+            }
+            let name = String(html[nameStart..<pos]).lowercased()
+
+            var probe = pos
+            while probe < end, isHTMLWhitespace(bytes[probe]) {
+                probe = bytes.index(after: probe)
+            }
+
+            if probe < end, bytes[probe] == 0x3D { // '='
+                probe = bytes.index(after: probe)
+                while probe < end, isHTMLWhitespace(bytes[probe]) {
+                    probe = bytes.index(after: probe)
+                }
+                guard probe < end else { return nil }
+
+                if bytes[probe] == 0x22 || bytes[probe] == 0x27 { // '"' or '\''
+                    let quote = bytes[probe]
+                    let valStart = bytes.index(after: probe)
+                    var valEnd = valStart
+                    while valEnd < end, bytes[valEnd] != quote {
+                        valEnd = bytes.index(after: valEnd)
+                    }
+                    guard valEnd < end else { return nil }
+                    pos = bytes.index(after: valEnd)
+                    attributes.append(ParsedScriptAttribute(
+                        name: name,
+                        value: String(html[valStart..<valEnd]),
+                        fullRange: wsStart..<pos
+                    ))
+                } else {
+                    let valStart = probe
+                    var valEnd = valStart
+                    while valEnd < end, !isHTMLWhitespace(bytes[valEnd]), bytes[valEnd] != 0x3E {
+                        valEnd = bytes.index(after: valEnd)
+                    }
+                    pos = valEnd
+                    attributes.append(ParsedScriptAttribute(
+                        name: name,
+                        value: String(html[valStart..<valEnd]),
+                        fullRange: wsStart..<pos
+                    ))
+                }
+            } else {
+                attributes.append(ParsedScriptAttribute(
+                    name: name,
+                    value: nil,
+                    fullRange: wsStart..<pos
+                ))
+            }
+        }
+
+        return nil
+    }
+
+    private static func classifyScriptType(_ rawType: String?) -> ScriptExecutionKind {
+        guard let rawType else { return .classic }
+        let trimmed = rawType.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .classic }
+        let essence = trimmed
+            .lowercased()
+            .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if essence.isEmpty { return .classic }
+        if essence == "module" { return .module }
+        if javascriptMIMETypes.contains(essence) { return .classic }
+        return .nonExecutable
+    }
+
+    private static func buildCleanedScriptAttributes(
+        in html: String,
+        from start: String.Index,
+        to end: String.Index,
+        attributes: [ParsedScriptAttribute]
+    ) -> String {
+        let stripped = attributes.filter {
+            $0.name == "type" || $0.name == "data-amgi-card-script" || $0.name == "data-amgi-script-type"
+        }
+        guard !stripped.isEmpty else {
+            return String(html[start..<end])
+        }
+        var result = ""
+        var cursor = start
+        for attr in stripped {
+            if cursor < attr.fullRange.lowerBound {
+                result.append(contentsOf: html[cursor..<attr.fullRange.lowerBound])
+            }
+            cursor = attr.fullRange.upperBound
+        }
+        if cursor < end {
+            result.append(contentsOf: html[cursor..<end])
+        }
         return result
     }
 
