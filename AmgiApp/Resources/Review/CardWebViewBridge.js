@@ -600,7 +600,11 @@ function amgiHoistDynamicHeadResources(element) {
     });
 }
 async function amgiSetInnerHTML(element, html) {
-    // Pause & drain video elements first (mirrors upstream setInnerHTML)
+    // Pause & drain media elements first (mirrors upstream setInnerHTML)
+    Array.from(element.getElementsByTagName('audio')).forEach(function(a) {
+        if (!a.paused) a.pause();
+        try { a.currentTime = 0; } catch(e) {}
+    });
     Array.from(element.getElementsByTagName('video')).forEach(function(v) {
         v.pause();
         while (v.firstChild) v.removeChild(v.firstChild);
@@ -659,6 +663,17 @@ function stopAllSystemAudio() {
         setAudioButtonState(a.nextElementSibling, 'play');
         a.onended = null;
     });
+    document.querySelectorAll('audio:not(.anki-sound-audio):not(#amgi-audio-queue-player)').forEach(function(a) {
+        if (!a.paused) a.pause();
+        try { a.currentTime = 0; } catch(e) {}
+    });
+    if (window.__ankiPreviewWordPlayback && window.__ankiPreviewWordPlayback.audio) {
+        try {
+            var previewAudio = window.__ankiPreviewWordPlayback.audio;
+            if (!previewAudio.paused) previewAudio.pause();
+            previewAudio.currentTime = 0;
+        } catch(e) {}
+    }
     var queuePlayer = document.getElementById('amgi-audio-queue-player');
     if (queuePlayer) {
         queuePlayer.pause();
@@ -838,6 +853,7 @@ function postOpenLink(rawHref) {
     try { window.webkit.messageHandlers.amgiOpenLink.postMessage(resolved); } catch(e) {}
 }
 document.addEventListener('click', function(event) {
+    if (event.defaultPrevented) return;
     var anchor = event.target && event.target.closest ? event.target.closest('a[href]') : null;
     if (!anchor) return;
     var href = anchor.getAttribute('href');

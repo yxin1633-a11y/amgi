@@ -11,6 +11,34 @@ public import AnkiKit
 import AnkiProto
 import SwiftProtobuf
 
+// MARK: - importCollectionPackage
+
+extension Request where Response == Void {
+    /// Replaces the collection at `colPath` (and its media) with the contents
+    /// of a `.colpkg` archive at `backupPath`. Upstream requires the collection
+    /// to be closed beforehand and reopened afterwards.
+    public static func importCollectionPackage(
+        colPath: String,
+        backupPath: String,
+        mediaFolder: String,
+        mediaDb: String
+    ) -> Self {
+        Self(
+            serviceId: ServiceID.importExport,
+            methodId: ImportExportMethod.importCollectionPackage,
+            encode: {
+                var proto = Anki_ImportExport_ImportCollectionPackageRequest()
+                proto.colPath = colPath
+                proto.backupPath = backupPath
+                proto.mediaFolder = mediaFolder
+                proto.mediaDb = mediaDb
+                return try proto.serializedData()
+            },
+            decode: { _ in () }
+        )
+    }
+}
+
 // MARK: - importAnkiPackage
 
 extension Request where Response == ImportLogSummary {

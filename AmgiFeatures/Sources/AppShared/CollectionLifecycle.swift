@@ -75,4 +75,8 @@ package final class CollectionLifecycle {
         transitioning = false
         if !unavailable && !collectionUnchanged { presentationID += 1 }
     }
+
+    package func notifyCollectionReplaced() {
+        if !unavailable { presentationID += 1 }
+    }
 }

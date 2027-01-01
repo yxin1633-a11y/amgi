@@ -13,6 +13,19 @@ import Dependencies
 
 @MainActor
 final class CardAssetScheme: NSObject, WKURLSchemeHandler {
+    enum ByteRangeResult: Equatable, Sendable {
+        case ignore
+        case satisfiable(ClosedRange<Int>)
+        case unsatisfiable(totalLength: Int)
+    }
+
+    private enum AssetResponse: Sendable {
+        case ok(Data)
+        case partial(Data, range: ClosedRange<Int>, totalLength: Int)
+        case rangeNotSatisfiable(totalLength: Int)
+        case notFound
+    }
+
     /// In-flight asset reads, keyed by task identity.
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
 
@@ -51,15 +64,63 @@ final class CardAssetScheme: NSObject, WKURLSchemeHandler {
         // NSInternalInconsistencyException).
         let key = ObjectIdentifier(urlSchemeTask)
         let mimeType = CardAssetPath.mimeType(for: fileURL)
+        let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range")
         tasks[key] = Task { [weak self] in
-            let data = try? await Task.detached(priority: .userInitiated) {
-                try Data(contentsOf: fileURL, options: .mappedIfSafe)
+            let assetResponse: AssetResponse = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
+                    return .notFound
+                }
+                guard let rangeHeader else {
+                    return .ok(data)
+                }
+                switch CardAssetScheme.parseByteRange(rangeHeader, totalLength: data.count) {
+                case .ignore:
+                    return .ok(data)
+                case .satisfiable(let byteRange):
+                    return .partial(Data(data[byteRange]), range: byteRange, totalLength: data.count)
+                case .unsatisfiable(let totalLength):
+                    return .rangeNotSatisfiable(totalLength: totalLength)
+                }
             }.value
+
             guard let self, self.tasks[key] != nil, !Task.isCancelled else { return }
             self.tasks[key] = nil
-            if let data {
-                self.respond(to: urlSchemeTask, url: url, statusCode: 200, mimeType: mimeType, data: data)
-            } else {
+
+            switch assetResponse {
+            case .ok(let data):
+                self.respond(
+                    to: urlSchemeTask,
+                    url: url,
+                    statusCode: 200,
+                    mimeType: mimeType,
+                    data: data,
+                    extraHeaders: ["Accept-Ranges": "bytes"]
+                )
+            case .partial(let slice, let range, let totalLength):
+                self.respond(
+                    to: urlSchemeTask,
+                    url: url,
+                    statusCode: 206,
+                    mimeType: mimeType,
+                    data: slice,
+                    extraHeaders: [
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": "bytes \(range.lowerBound)-\(range.upperBound)/\(totalLength)",
+                    ]
+                )
+            case .rangeNotSatisfiable(let totalLength):
+                self.respond(
+                    to: urlSchemeTask,
+                    url: url,
+                    statusCode: 416,
+                    mimeType: "text/plain",
+                    data: Data(),
+                    extraHeaders: [
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": "bytes */\(totalLength)",
+                    ]
+                )
+            case .notFound:
                 self.respond(to: urlSchemeTask, url: url, statusCode: 404, mimeType: "text/plain", data: Data())
             }
         }
@@ -67,6 +128,56 @@ final class CardAssetScheme: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
         tasks.removeValue(forKey: ObjectIdentifier(urlSchemeTask))?.cancel()
+    }
+
+    nonisolated static func parseByteRange(_ header: String, totalLength: Int) -> ByteRangeResult {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes=") else {
+            return .ignore
+        }
+        let spec = trimmed.dropFirst("bytes=".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Multi-range requests fall back to full representation per RFC 9110.
+        guard !spec.isEmpty, !spec.contains(",") else {
+            return .ignore
+        }
+
+        let parts = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else {
+            return .ignore
+        }
+        let startPart = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let endPart = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if startPart.isEmpty {
+            guard !endPart.isEmpty, let suffixLength = Int(endPart), suffixLength >= 0 else {
+                return .ignore
+            }
+            guard suffixLength > 0, totalLength > 0 else {
+                return .unsatisfiable(totalLength: totalLength)
+            }
+            let start = max(0, totalLength - suffixLength)
+            return .satisfiable(start...(totalLength - 1))
+        }
+
+        guard let start = Int(startPart), start >= 0 else {
+            return .ignore
+        }
+
+        if endPart.isEmpty {
+            guard totalLength > 0, start < totalLength else {
+                return .unsatisfiable(totalLength: totalLength)
+            }
+            return .satisfiable(start...(totalLength - 1))
+        }
+
+        guard let rawEnd = Int(endPart), rawEnd >= start else {
+            return .ignore
+        }
+        guard totalLength > 0, start < totalLength else {
+            return .unsatisfiable(totalLength: totalLength)
+        }
+        let end = min(rawEnd, totalLength - 1)
+        return .satisfiable(start...end)
     }
 }
 
@@ -76,17 +187,22 @@ private extension CardAssetScheme {
         url: URL,
         statusCode: Int,
         mimeType: String,
-        data: Data
+        data: Data,
+        extraHeaders: [String: String] = [:]
     ) {
+        var headers: [String: String] = [
+            "Content-Type": mimeType,
+            "Content-Length": String(data.count),
+            "Cache-Control": "no-cache",
+        ]
+        for (key, value) in extraHeaders {
+            headers[key] = value
+        }
         guard let response = HTTPURLResponse(
             url: url,
             statusCode: statusCode,
             httpVersion: "HTTP/1.1",
-            headerFields: [
-                "Content-Type": mimeType,
-                "Content-Length": String(data.count),
-                "Cache-Control": "no-cache",
-            ]
+            headerFields: headers
         ) else {
             task.didFailWithError(URLError(.badServerResponse))
             return

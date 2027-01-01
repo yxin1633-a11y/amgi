@@ -14,6 +14,7 @@ import DependenciesMacros
 @DependencyClient
 public struct ImportExportService: Sendable {
     public var importAnkiPackage: @Sendable (_ path: String) throws -> String
+    public var importCollectionPackage: @Sendable (_ backupPath: String) throws -> Void
     public var exportCollectionPackage: @Sendable (_ outPath: String, _ includeMedia: Bool) throws -> Void
     public var exportDeckPackage: @Sendable (
         _ deckId: DeckID,
@@ -42,6 +43,28 @@ extension ImportExportService: DependencyKey {
             importAnkiPackage: { path in
                 let log = try backend.invoke(.importAnkiPackage(path: path))
                 return "Imported: \(log.newCount) new, \(log.updatedCount) updated, \(log.duplicateCount) duplicates"
+            },
+            importCollectionPackage: { backupPath in
+                guard let paths = backend.currentCollectionPaths else {
+                    throw BackendError(
+                        kind: .invalidInput,
+                        message: "importCollectionPackage called before any collection was opened"
+                    )
+                }
+                // Upstream Anki's import_collection_package requires the
+                // collection to be closed before replacing collection.anki2
+                // and media, and leaves it closed on return.
+                try? backend.closeCollection()
+                let imported = Result {
+                    try backend.invoke(.importCollectionPackage(
+                        colPath: paths.collection,
+                        backupPath: backupPath,
+                        mediaFolder: paths.mediaFolder,
+                        mediaDb: paths.mediaDb
+                    ))
+                }
+                try backend.reopenCollection()
+                try imported.get()
             },
             exportCollectionPackage: { outPath, includeMedia in
                 let export = Result { try backend.invoke(.exportCollectionPackage(outPath: outPath, includeMedia: includeMedia)) }

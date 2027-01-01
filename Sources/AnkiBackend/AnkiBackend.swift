@@ -26,12 +26,18 @@ public final class AnkiBackend: Sendable {
     /// that would have said so.
     private let mediaFolderStorage = Mutex<String?>(nil)
 
-    private struct OpenPaths: Sendable {
-        let collection: String
-        let mediaFolder: String
-        let mediaDb: String
+    public struct CollectionPaths: Sendable {
+        public let collection: String
+        public let mediaFolder: String
+        public let mediaDb: String
     }
-    private let openPathsStorage = Mutex<OpenPaths?>(nil)
+    private let openPathsStorage = Mutex<CollectionPaths?>(nil)
+
+    /// Paths of the currently open collection, or nil if no collection has been
+    /// opened yet. Safe to read from any thread.
+    public var currentCollectionPaths: CollectionPaths? {
+        openPathsStorage.withLock { $0 }
+    }
 
     /// Absolute path of the open collection's media folder, or nil if no
     /// collection is currently open. Safe to read from any thread; callers
@@ -126,7 +132,7 @@ public final class AnkiBackend: Sendable {
 
         mediaFolderStorage.withLock { $0 = mediaFolderPath }
         openPathsStorage.withLock {
-            $0 = OpenPaths(
+            $0 = CollectionPaths(
                 collection: collectionPath,
                 mediaFolder: mediaFolderPath,
                 mediaDb: mediaDbPath

@@ -8,6 +8,7 @@
 import AppCore
 import AppShared
 import Reader
+import ReaderFeature
 import AnkiBackend
 import AnkiClients
 import Dependencies
@@ -29,6 +30,7 @@ public enum AmgiRoot {
     @MainActor
     private static func bootstrapBody() {
         AnkiClientsRegistration.ensureLiveClientsLinked()
+        ReaderFeatureRegistration.ensureLiveClientsLinked()
         WordSpotlightController.shared.installNotificationDelegate()
         // Multi-profile bootstrap: migrate legacy single-collection layout
         // into the default profile, then open the selected profile's

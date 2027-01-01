@@ -15,6 +15,7 @@ import Theme
 enum ImportError: Error, LocalizedError {
     case accessDenied
     case unreadableFile(String)
+    case transitionInProgress
     case importFailed(String)
 
     var errorDescription: String? {
@@ -23,6 +24,8 @@ enum ImportError: Error, LocalizedError {
             return L("Cannot access the selected file")
         case .unreadableFile(let detail):
             return L("Cannot read the selected file: \(detail)")
+        case .transitionInProgress:
+            return L("Cannot restore backup while another operation is in progress.")
         case .importFailed(let msg):
             return msg
         }
@@ -33,6 +36,16 @@ public enum ImportHelper {
     public static func isSupportedPackageURL(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return ext == "apkg" || ext == "colpkg"
+    }
+
+    public static func isCollectionPackageURL(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "colpkg"
+    }
+
+    public static func cleanupInboxFileIfNeeded(_ url: URL) {
+        if isInDocumentsInbox(url) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     /// Returns `.apkg` and `.colpkg` files placed directly in the app's
@@ -59,12 +72,43 @@ public enum ImportHelper {
     }
 
     public static func importPackage(from url: URL) async throws -> String {
+        if isCollectionPackageURL(url) {
+            return try await importCollectionPackage(from: url)
+        }
         let tempFile = try await copyPackageToTemporaryFile(from: url)
         defer { try? FileManager.default.removeItem(at: tempFile) }
 
         @Dependency(\.importExportService) var importExportService
         let path = tempFile.path
         return try await backendOffload { try importExportService.importAnkiPackage(path) }
+    }
+
+    public static func importCollectionPackage(from url: URL) async throws -> String {
+        let admitted = await MainActor.run { CollectionLifecycle.shared.beginTransition() }
+        guard admitted else {
+            cleanupInboxFileIfNeeded(url)
+            throw ImportError.transitionInProgress
+        }
+
+        do {
+            await CollectionLifecycle.shared.drain()
+
+            let tempFile = try await copyPackageToTemporaryFile(from: url)
+            defer { try? FileManager.default.removeItem(at: tempFile) }
+
+            @Dependency(\.importExportService) var importExportService
+            let path = tempFile.path
+            try await backendOffload { try importExportService.importCollectionPackage(path) }
+            await MainActor.run {
+                CollectionLifecycle.shared.finishTransition(collectionUnchanged: true)
+            }
+            return L("Collection backup restored.")
+        } catch {
+            await MainActor.run {
+                CollectionLifecycle.shared.finishTransition(collectionUnchanged: true)
+            }
+            throw error
+        }
     }
 
     @concurrent
@@ -102,8 +146,13 @@ public enum ImportHelper {
             ) { mappedURL in
                 do {
                     try? FileManager.default.removeItem(at: tempFile)
-                    let data = try Data(contentsOf: mappedURL)
-                    try data.write(to: tempFile, options: .atomic)
+                    do {
+                        try FileManager.default.copyItem(at: mappedURL, to: tempFile)
+                    } catch {
+                        try? FileManager.default.removeItem(at: tempFile)
+                        let data = try Data(contentsOf: mappedURL, options: .mappedIfSafe)
+                        try data.write(to: tempFile, options: .atomic)
+                    }
                     copied = true
                 } catch {
                     readError = error

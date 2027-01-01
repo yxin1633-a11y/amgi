@@ -14,7 +14,7 @@ import UIKit
 #endif
 
 private enum ImportAlert: Equatable, Sendable {
-    case succeeded(String)
+    case succeeded(String, collectionReplaced: Bool)
     case failed(String)
 
     var title: String {
@@ -26,7 +26,7 @@ private enum ImportAlert: Equatable, Sendable {
 
     var message: String {
         switch self {
-        case .succeeded(let summary): summary
+        case .succeeded(let summary, _): summary
         case .failed(let message): message
         }
     }
@@ -40,6 +40,7 @@ private struct DeckImportModifier: ViewModifier {
     @State private var showDocumentPicker = false
     @State private var showSourceDialog = false
     @State private var documentsPackages: [URL] = []
+    @State private var pendingCollectionBackupURL: URL?
     @State private var status: ImportStatusBanner.Status?
     @State private var alert: ImportAlert?
 
@@ -89,8 +90,43 @@ private struct DeckImportModifier: ViewModifier {
             .overlay(alignment: .top) { ImportStatusBanner(status: status) }
             .animation(AmgiMotion.momentum, value: status)
             .alert(
+                L("Restore Collection Backup?"),
+                isPresented: Binding(
+                    get: { pendingCollectionBackupURL != nil },
+                    set: { isShowing in
+                        if !isShowing, let url = pendingCollectionBackupURL {
+                            ImportHelper.cleanupInboxFileIfNeeded(url)
+                            pendingCollectionBackupURL = nil
+                        }
+                    }
+                ),
+                presenting: pendingCollectionBackupURL
+            ) { url in
+                Button(L("Restore"), role: .destructive) {
+                    pendingCollectionBackupURL = nil
+                    runImport(url, isCollectionPackage: true, afterPickerDismissal: false)
+                }
+                Button(L("Cancel"), role: .cancel) {
+                    ImportHelper.cleanupInboxFileIfNeeded(url)
+                    pendingCollectionBackupURL = nil
+                }
+            } message: { _ in
+                Text("Restoring a .colpkg backup will replace all existing decks and study history in the current profile. Continue?", bundle: .module)
+            }
+            .alert(
                 alert?.title ?? "",
-                isPresented: Binding(get: { alert != nil }, set: { if !$0 { alert = nil } }),
+                isPresented: Binding(
+                    get: { alert != nil },
+                    set: { isShowing in
+                        if !isShowing {
+                            let dismissed = alert
+                            alert = nil
+                            if case .succeeded(_, true) = dismissed {
+                                CollectionLifecycle.shared.notifyCollectionReplaced()
+                            }
+                        }
+                    }
+                ),
                 presenting: alert
             ) { _ in
                 Button(L("OK"), role: .cancel) {}
@@ -140,16 +176,36 @@ private extension DeckImportModifier {
             return
         }
 
+        if ImportHelper.isCollectionPackageURL(url) {
+            if afterPickerDismissal {
+                Task {
+                    try? await Task.sleep(for: .milliseconds(450))
+                    pendingCollectionBackupURL = url
+                }
+            } else {
+                pendingCollectionBackupURL = url
+            }
+            return
+        }
+
+        runImport(url, isCollectionPackage: false, afterPickerDismissal: afterPickerDismissal)
+    }
+
+    func runImport(_ url: URL, isCollectionPackage: Bool, afterPickerDismissal: Bool) {
+        if case .importing = status { return }
+
         let startedAt = ContinuousClock.now
         let minimumAlertDelay: Duration = afterPickerDismissal ? .milliseconds(450) : .zero
         Task {
             status = .importing(fileName: url.lastPathComponent)
             do {
-                let summary = try await ImportHelper.importPackage(from: url)
+                let summary = isCollectionPackage
+                    ? try await ImportHelper.importCollectionPackage(from: url)
+                    : try await ImportHelper.importPackage(from: url)
                 onRefresh()
                 status = .finished(summary: summary)
                 await waitRemainingDelay(since: startedAt, minimum: minimumAlertDelay)
-                alert = .succeeded(summary)
+                alert = .succeeded(summary, collectionReplaced: isCollectionPackage)
                 try? await Task.sleep(for: .seconds(3))
                 if case .finished = status {
                     status = nil

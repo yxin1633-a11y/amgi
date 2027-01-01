@@ -6,6 +6,7 @@
 //
 
 import AppShared
+import ReaderDictionary
 package import SwiftUI
 
 /// The concrete `LookupPopupProviding` the app root injects.
@@ -29,5 +30,11 @@ package struct ReaderDictionarySettings: DictionarySettingsProviding {
 
     package func settings() -> AnyView {
         AnyView(ReaderDictionarySettingsView())
+    }
+}
+
+package enum ReaderFeatureRegistration {
+    package static func ensureLiveClientsLinked() {
+        ReaderDictionaryRegistration.ensureLiveClientsLinked()
     }
 }
