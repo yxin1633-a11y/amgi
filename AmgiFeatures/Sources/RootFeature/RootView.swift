@@ -28,6 +28,7 @@ public struct RootView: View {
     public init() {}
 
     @Shared(.onboardingCompleted) private var onboardingCompleted
+    @Shared(.syncMode) private var syncMode
     @Environment(\.scenePhase) private var scenePhase
     @Shared(.appStorage(AppearancePreferences.Keys.appFont))
     private var appFontRaw: String = AppFont.system.rawValue
@@ -37,6 +38,7 @@ public struct RootView: View {
 
     @State private var pendingReviewDeckId: DeckID?
     @State private var showImport = false
+    @State private var incomingImportURL: URL?
     @State private var refreshID = UUID()
     @State private var wordSheet: WordSpotlightSheet?
     private let wordSpotlight = WordSpotlightController.shared
@@ -80,6 +82,15 @@ public struct RootView: View {
                 }
             }
             .onOpenURL { url in
+                if url.isFileURL, ImportHelper.isSupportedPackageURL(url) {
+                    guard AmgiRoot.startupError == nil else { return }
+                    incomingImportURL = url
+                    if !onboardingCompleted {
+                        $syncMode.withLock { $0 = .local }
+                        $onboardingCompleted.withLock { $0 = true }
+                    }
+                    return
+                }
                 if let link = WordSpotlightLink(url: url) {
                     wordSheet = .word(link)
                     return
@@ -157,7 +168,7 @@ public struct RootView: View {
         }
         // still drives the tabs not yet on CollectionStore
         .syncFlow { refreshID = UUID() }
-        .deckImport(isPresented: $showImport) {
+        .deckImport(isPresented: $showImport, incomingURL: $incomingImportURL) {
             store.invalidateAll()
             refreshID = UUID()
         }

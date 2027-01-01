@@ -26,6 +26,7 @@ public struct LibraryListContent: View {
     let onDeleteDeck: (Int64) async -> Void
     let onRenameDeck: (DeckRowViewData) -> Void
     let onCreateDeck: () -> Void
+    let onImportDeck: (() -> Void)?
 
     @AppStorage("appearance_deck_layout") private var layout: DeckLayout = .list
 
@@ -37,7 +38,8 @@ public struct LibraryListContent: View {
         onTapDeck: @escaping (DeckRowViewData) -> Void,
         onDeleteDeck: @escaping (Int64) async -> Void,
         onRenameDeck: @escaping (DeckRowViewData) -> Void,
-        onCreateDeck: @escaping () -> Void
+        onCreateDeck: @escaping () -> Void,
+        onImportDeck: (() -> Void)? = nil
     ) {
         self.state = state
         self.selectedDeckID = selectedDeckID
@@ -47,6 +49,7 @@ public struct LibraryListContent: View {
         self.onDeleteDeck = onDeleteDeck
         self.onRenameDeck = onRenameDeck
         self.onCreateDeck = onCreateDeck
+        self.onImportDeck = onImportDeck
     }
 
     public var body: some View {
@@ -61,6 +64,10 @@ public struct LibraryListContent: View {
             } actions: {
                 Button(L("Create Deck"), action: onCreateDeck)
                     .buttonStyle(.borderedProminent)
+                if let onImportDeck {
+                    Button(L("Import Deck"), action: onImportDeck)
+                        .buttonStyle(.bordered)
+                }
             }
         case .failed(let message):
             ContentUnavailableView {

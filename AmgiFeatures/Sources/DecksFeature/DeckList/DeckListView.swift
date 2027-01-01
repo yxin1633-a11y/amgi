@@ -63,7 +63,8 @@ package struct DeckListView: View {
             onTapDeck: { row in pendingDeck = row.asDeckInfo },
             onDeleteDeck: { rawID in await model.delete(DeckID(rawID)) },
             onRenameDeck: { row in renameTarget = row },
-            onCreateDeck: { showCreateSheet = true }
+            onCreateDeck: { showCreateSheet = true },
+            onImportDeck: onImport
         )
         .equatable()
         .navigationTitle(L("Library"))
@@ -115,7 +116,12 @@ package struct DeckListView: View {
                     Label(L("Browse Notes"), systemImage: "doc.text")
                 }
                 #endif
-                Button(action: onImport) {
+                Button {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(250))
+                        onImport()
+                    }
+                } label: {
                     Label(L("Import Deck…"), systemImage: "square.and.arrow.down")
                 }
             } label: {
